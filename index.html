@@ -209,7 +209,7 @@
     <section class="view" id="view-tools">
       <div class="card">
         <h2>📥 导入库存（盘点结果 / 初始数据 / 每周产品汇总）</h2>
-        <p class="muted">导入的表格需要包含"库位、条码、数量"三列。导入会把对应库位+条码的库存<b>直接设置</b>为表格里的数量（不是累加），适合盘点后一次性核对更新，也适合第一次把旧表格数据搬进来，或者每周导入最新的产品汇总表。为了导入几千条也能很快、不刷屏，这个批量导入不会在"记录"页留下逐条流水，导入结果只显示在下面。</p>
+        <p class="muted">导入的表格需要包含"库位、条码、数量"三列。导入会把对应库位+条码的库存<b>直接设置</b>为表格里的数量（不是累加），适合盘点后一次性核对更新，也适合第一次把旧表格数据搬进来，或者每周导入最新的产品汇总表。为了导入几千条也能很快、不刷屏，这个批量导入不会在"记录"页留下逐条流水，导入结果只显示在下面。<br/>如果是最原始那种"库位＋并排几组编号/数量"的库位区块表（像最早的仓储库位表.xls），选好文件后会自动识别并展开成一行一条，不用手动选列。</p>
         <label>这批数据属于哪个区域</label>
         <select id="invZone">
           <option value="架上" selected>架上（货架/拣货位，如原来的库位区块）</option>
@@ -976,6 +976,40 @@ function detectColumns(rows){
   }
   return {headerIdx, dataStartIdx: headerIdx>=0 ? headerIdx+1 : 0, cols};
 }
+/* ---- 识别"原始库位区块表"格式：第一列是库位（只在换库位那一行填，后面几行空着表示同一个库位），
+   右边并排若干组"编号/数量"（比如原始仓储库位表.xls就是 库位｜编号｜数量｜(空)｜编号｜数量）。
+   这种格式跟已经整理成一行一条记录的表格（如每周的产品汇总.xls）长得不一样，普通的按列对应导入
+   没法直接处理，需要先把库位往下补全、再把每组编号/数量拆成独立的一行。识别不出就返回 null，
+   调用方会退回原来的手动选列流程。 ---- */
+function tryParseLocationBlockSheet(rows){
+  if(!rows.length) return null;
+  const header = (rows[0]||[]).map(c=>String(c??'').trim());
+  if(!header[0] || !header[0].includes('库位')) return null;
+  const pairs = [];
+  for(let i=1;i<header.length-1;i++){
+    if(header[i] && header[i].includes('编号') && header[i+1] && header[i+1].includes('数量')) pairs.push(i);
+  }
+  if(!pairs.length) return null;
+  const items = [];
+  let skipped = 0; // 有库位+编号，但数量格是空的/不是数字，没法导入，先记个数提醒用户
+  let currentLoc = null;
+  for(let r=1;r<rows.length;r++){
+    const row = rows[r]||[];
+    const locVal = String(row[0]??'').trim();
+    if(locVal) currentLoc = locVal;
+    if(!currentLoc) continue;
+    pairs.forEach(p=>{
+      const bc = String(row[p]??'').trim();
+      if(!bc) return;
+      const qtyRaw = row[p+1];
+      const qty = parseFloat(qtyRaw);
+      if(qtyRaw!=='' && qtyRaw!=null && !isNaN(qty)) items.push({location:currentLoc, barcode:bc, quantity:qty});
+      else skipped++;
+    });
+  }
+  items.skipped = skipped;
+  return items;
+}
 function guessColumnFor(cols, keywords){
   for(const c of cols){ for(const k of keywords){ if(c.label.includes(k)) return c.idx; } }
   return -1;
@@ -1025,8 +1059,25 @@ document.getElementById('invFile').addEventListener('change', async (e)=>{
   try{
     const wb = await parseWorkbookFile(file);
     const {rows} = analyzeSheet(wb);
+
+    const blockItems = tryParseLocationBlockSheet(rows);
+    if(blockItems && blockItems.length){
+      invParsed = {mode:'block', items: blockItems};
+      const skipTxt = blockItems.skipped ? `（另有 ${blockItems.skipped} 条只有编号、数量格是空的，没法导入，已跳过）` : '';
+      mapArea.innerHTML = `<div class="muted">✅ 已识别为"原始库位区块表"格式（库位 + 多组编号/数量并排），自动展开成 ${blockItems.length} 条库存记录，不用再手动选列。${skipTxt}</div>`;
+      let html = '<div class="preview-wrap"><table><thead><tr><th>库位</th><th>编号</th><th>数量</th></tr></thead><tbody>';
+      blockItems.slice(0,5).forEach(it=>{
+        html += `<tr><td>${escapeHtml(it.location)}</td><td>${escapeHtml(it.barcode)}</td><td>${escapeHtml(it.quantity)}</td></tr>`;
+      });
+      html += '</tbody></table></div>';
+      html += `<div class="muted" style="margin-top:6px;">共 ${blockItems.length} 条（预览前 ${Math.min(5,blockItems.length)} 条）</div>`;
+      previewArea.innerHTML = html;
+      importBtn.style.display = 'block';
+      return;
+    }
+
     const det = detectColumns(rows);
-    invParsed = {rows};
+    invParsed = {mode:'mapped', rows};
     const locGuess = guessColumnFor(det.cols, ['库位','位置']);
     const bcGuess = guessColumnFor(det.cols, ['编号','条码']);
     const qtyGuess = guessColumnFor(det.cols, ['数量','件数','库存']);
@@ -1054,27 +1105,41 @@ document.getElementById('invFile').addEventListener('change', async (e)=>{
 document.getElementById('invImportBtn').addEventListener('click', async ()=>{
   const btn = document.getElementById('invImportBtn');
   const resultEl = document.getElementById('invImportResult');
-  const locIdx = parseInt(document.getElementById('invMapLocation').value);
-  const bcIdx = parseInt(document.getElementById('invMapBarcode').value);
-  const qtyIdx = parseInt(document.getElementById('invMapQty').value);
-  const dataStart = Math.max(0,(parseInt(document.getElementById('invDataStart').value)||1)-1);
   const zone = document.getElementById('invZone').value;
   const clearFirst = document.getElementById('invClearZone').checked;
-  if(locIdx<0 || bcIdx<0 || qtyIdx<0){ toast('请先选择 库位/编号/数量 对应的列'); return; }
-  if(clearFirst && !confirm(`确定吗？这会先把"${zone}"区域现有的库存记录全部清掉，再导入这份表格的数据。\n\n"${zone==='架上'?'架下':'架上'}"区域不受影响。`)) return;
-  btn.disabled = true;
-  resultEl.innerHTML = '';
-  try{
-    const itemMap = new Map();
+
+  // 同一库位+编号出现多次时，以最后一次为准（原始区块表按日期顺序排列，
+  // 也可能出现重复；普通列对应表也是同样规则）
+  const dedupe = list=>{
+    const m = new Map();
+    list.forEach(it=> m.set(it.location+'|'+it.barcode, it));
+    return Array.from(m.values());
+  };
+
+  let items;
+  if(invParsed && invParsed.mode==='block'){
+    items = dedupe(invParsed.items);
+  } else {
+    const locIdx = parseInt(document.getElementById('invMapLocation').value);
+    const bcIdx = parseInt(document.getElementById('invMapBarcode').value);
+    const qtyIdx = parseInt(document.getElementById('invMapQty').value);
+    const dataStart = Math.max(0,(parseInt(document.getElementById('invDataStart').value)||1)-1);
+    if(locIdx<0 || bcIdx<0 || qtyIdx<0){ toast('请先选择 库位/编号/数量 对应的列'); return; }
+    const parsed = [];
     invParsed.rows.slice(dataStart).forEach(r=>{
       const loc = String(r[locIdx]??'').trim();
       const bc = String(r[bcIdx]??'').trim();
       const qty = parseFloat(r[qtyIdx]);
       if(!loc || !bc || isNaN(qty)) return;
-      itemMap.set(loc+'|'+bc, {location:loc, barcode:bc, quantity:qty}); // 同一库位+编号出现多次时，以表格里最后一行为准
+      parsed.push({location:loc, barcode:bc, quantity:qty});
     });
-    const items = Array.from(itemMap.values());
-    if(!items.length){ toast('没有解析到有效的库存行（库位/编号/数量都要有值）'); return; }
+    items = dedupe(parsed);
+  }
+  if(!items.length){ toast('没有解析到有效的库存行（库位/编号/数量都要有值）'); return; }
+  if(clearFirst && !confirm(`确定吗？这会先把"${zone}"区域现有的库存记录全部清掉，再导入这份表格的数据。\n\n"${zone==='架上'?'架下':'架上'}"区域不受影响。`)) return;
+  btn.disabled = true;
+  resultEl.innerHTML = '';
+  try{
 
     // 导入会顺带自动登记条码，所以要在写入之前先记一份"已经见过的编号"快照，
     // 不然导入完再查就已经全都"认识"了，永远不会提示新编号
