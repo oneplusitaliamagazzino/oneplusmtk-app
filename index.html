@@ -308,18 +308,21 @@ function localEnsureLocation(db, code, zone){
   if(!loc){ loc = {code, zone: zone||'架上'}; db.locations.push(loc); }
   return loc;
 }
+/* 区域记在每条库存上（r.zone）；老的本地数据没有 r.zone，就退回用库位上的区域 */
 function localZoneOf(db, code){
   const loc = db.locations.find(l=>l.code===code);
   return loc ? loc.zone : '架上';
 }
+function localRowZone(db, r){ return r.zone || localZoneOf(db, r.location_code); }
 
 function localAdjust(location, barcode, delta, zone){
   const db = localDB();
+  zone = zone||'架上';
   localEnsureLocation(db, location, zone);
   localEnsureProduct(db, barcode);
-  let row = db.inventory.find(r => r.location_code===location && r.barcode===barcode);
-  if(row){ row.quantity += delta; row.updated_at = new Date().toISOString(); }
-  else{ row = {location_code:location, barcode, quantity:delta, updated_at:new Date().toISOString()}; db.inventory.push(row); }
+  let row = db.inventory.find(r => r.location_code===location && r.barcode===barcode && localRowZone(db,r)===zone);
+  if(row){ row.zone = zone; row.quantity += delta; row.updated_at = new Date().toISOString(); }
+  else{ row = {location_code:location, barcode, zone, quantity:delta, updated_at:new Date().toISOString()}; db.inventory.push(row); }
   saveLocalDB(db);
   return row.quantity;
 }
@@ -333,12 +336,13 @@ function localAddMovement(m){
 }
 function localSet(location, barcode, quantity, note, zone){
   const db = localDB();
+  zone = zone||'架上';
   localEnsureLocation(db, location, zone);
   localEnsureProduct(db, barcode);
-  let row = db.inventory.find(r => r.location_code===location && r.barcode===barcode);
+  let row = db.inventory.find(r => r.location_code===location && r.barcode===barcode && localRowZone(db,r)===zone);
   const oldQty = row ? row.quantity : 0;
-  if(row){ row.quantity = quantity; row.updated_at = new Date().toISOString(); }
-  else{ row = {location_code:location, barcode, quantity, updated_at:new Date().toISOString()}; db.inventory.push(row); }
+  if(row){ row.zone = zone; row.quantity = quantity; row.updated_at = new Date().toISOString(); }
+  else{ row = {location_code:location, barcode, zone, quantity, updated_at:new Date().toISOString()}; db.inventory.push(row); }
   saveLocalDB(db);
   if(quantity !== oldQty){
     localAddMovement({type: quantity>=oldQty?'in':'out', barcode, location_code:location, quantity: Math.abs(quantity-oldQty), note: note||'导入/盘点设置'});
@@ -371,25 +375,24 @@ function localGetProduct(barcode){
 }
 function localBulkSet(items, zone){
   const db = localDB();
-  const uniqLocs = new Set(items.map(i=>i.location));
-  uniqLocs.forEach(code=>{
-    const existing = db.locations.find(l=>l.code===code);
-    if(existing){ existing.zone = zone||'架上'; } else { db.locations.push({code, zone: zone||'架上'}); }
-  });
+  zone = zone||'架上';
+  // 先把老数据的区域固定到每条库存上，再登记新库位（已存在的库位不改区域）
+  db.inventory.forEach(r=>{ if(!r.zone) r.zone = localZoneOf(db, r.location_code); });
+  new Set(items.map(i=>i.location)).forEach(code=> localEnsureLocation(db, code, zone));
   const uniqBarcodes = new Set(items.map(i=>i.barcode));
   uniqBarcodes.forEach(bc=> localEnsureProduct(db, bc));
-  const key = (loc,bc)=> loc+'|'+bc;
+  const key = (loc,bc,z)=> loc+'|'+bc+'|'+z;
   const idx = new Map();
-  db.inventory.forEach((r,i)=> idx.set(key(r.location_code,r.barcode), i));
+  db.inventory.forEach((r,i)=> idx.set(key(r.location_code,r.barcode,r.zone), i));
   const ts = new Date().toISOString();
   items.forEach(it=>{
-    const k = key(it.location, it.barcode);
+    const k = key(it.location, it.barcode, zone);
     if(idx.has(k)){
       db.inventory[idx.get(k)].quantity = it.quantity;
       db.inventory[idx.get(k)].updated_at = ts;
     } else {
       idx.set(k, db.inventory.length);
-      db.inventory.push({location_code: it.location, barcode: it.barcode, quantity: it.quantity, updated_at: ts});
+      db.inventory.push({location_code: it.location, barcode: it.barcode, zone, quantity: it.quantity, updated_at: ts});
     }
   });
   saveLocalDB(db);
@@ -397,9 +400,8 @@ function localBulkSet(items, zone){
 }
 function localClearZone(zone){
   const db = localDB();
-  const codes = new Set(db.locations.filter(l=>l.zone===zone).map(l=>l.code));
   const before = db.inventory.length;
-  db.inventory = db.inventory.filter(r=>!codes.has(r.location_code));
+  db.inventory = db.inventory.filter(r=> localRowZone(db, r) !== zone);
   const removed = before - db.inventory.length;
   saveLocalDB(db);
   return removed;
@@ -446,20 +448,17 @@ async function stockOut(barcode, location, qty, note, zone){
 /* 给库存行补上"架上/架下"区域信息，方便查询时分组显示 */
 function attachLocalZones(rows){
   const db = localDB();
-  return rows.map(r=> Object.assign({}, r, {zone: localZoneOf(db, r.location_code)}));
+  return rows.map(r=> Object.assign({}, r, {zone: localRowZone(db, r)}));
 }
+/* 云端库存行自己带 zone 字段，这里只兜底空值 */
 function flattenCloudZone(rows){
-  return (rows||[]).map(r=>{
-    const zone = r.locations ? r.locations.zone : '架上';
-    const { locations, ...rest } = r;
-    return Object.assign(rest, {zone: zone||'架上'});
-  });
+  return (rows||[]).map(r=> Object.assign({}, r, {zone: r.zone||'架上'}));
 }
 
 async function getInventoryByBarcode(barcode){
   barcode = barcode.trim();
   if(mode==='cloud'){
-    const { data, error } = await sb.from('inventory').select('*, locations(zone)').eq('barcode', barcode).order('location_code');
+    const { data, error } = await sb.from('inventory').select('*').eq('barcode', barcode).order('location_code');
     if(error) throw error;
     return flattenCloudZone(data);
   }
@@ -468,7 +467,7 @@ async function getInventoryByBarcode(barcode){
 async function getInventoryByLocation(location){
   location = location.trim();
   if(mode==='cloud'){
-    const { data, error } = await sb.from('inventory').select('*, locations(zone)').eq('location_code', location).order('barcode');
+    const { data, error } = await sb.from('inventory').select('*').eq('location_code', location).order('barcode');
     if(error) throw error;
     return flattenCloudZone(data);
   }
@@ -479,7 +478,7 @@ async function searchInventoryFuzzy(q){
   q = q.trim();
   if(!q) return [];
   if(mode==='cloud'){
-    const { data, error } = await sb.from('inventory').select('*, locations(zone)')
+    const { data, error } = await sb.from('inventory').select('*')
       .or(`barcode.ilike.%${q}%,location_code.ilike.%${q}%`)
       .order('location_code');
     if(error) throw error;
@@ -491,7 +490,7 @@ async function searchInventoryFuzzy(q){
 }
 async function listAllInventory(){
   if(mode==='cloud'){
-    const { data, error } = await sb.from('inventory').select('*, locations(zone)').order('location_code');
+    const { data, error } = await sb.from('inventory').select('*').order('location_code');
     if(error) throw error;
     return flattenCloudZone(data);
   }
@@ -507,7 +506,7 @@ async function listMovements(limit=100){
 }
 
 /* ---- 直接设置库存数量（导入 / 盘点用，覆盖而非累加） ---- */
-async function setInventory(location, barcode, quantity, note){
+async function setInventory(location, barcode, quantity, note, zone){
   location = String(location).trim(); barcode = String(barcode).trim();
   if(mode==='cloud'){
     const { data, error } = await sb.rpc('set_inventory', {p_location: location, p_barcode: barcode, p_quantity: quantity, p_note: note||'导入/盘点设置', p_zone: zone||'架上'});
@@ -518,8 +517,9 @@ async function setInventory(location, barcode, quantity, note){
 }
 
 /* ---- 批量设置库存（Excel导入专用，一次性写入几千条也很快，不会像一条条调用那样卡）
-   items: [{location, barcode, quantity}]，直接覆盖对应库位+编号的数量，库位统一打上 zone 标签
-   （架上/架下），已存在的库位区域也会被这次导入的选择覆盖，因为是你自己明确选的区域。
+   items: [{location, barcode, quantity}]，直接覆盖对应 库位+编号+区域 的数量。
+   区域(架上/架下)记在每条库存上，所以导入架上不会动到同库位的架下数据，反之亦然。
+   已存在的库位不会被改区域。
    为了速度和避免刷屏，这个批量导入不会像 setInventory 那样每条都记一笔"记录"页流水，
    导入结果只显示在"工具"页当次的汇总里。 ---- */
 async function bulkSetInventory(items, zone, onProgress){
@@ -530,7 +530,7 @@ async function bulkSetInventory(items, zone, onProgress){
     const chunk = (arr,size)=>{ const out=[]; for(let i=0;i<arr.length;i+=size) out.push(arr.slice(i,i+size)); return out; };
 
     for(const c of chunk(uniqLocations, 1000)){
-      const { error } = await sb.from('locations').upsert(c, {onConflict:'code'});
+      const { error } = await sb.from('locations').upsert(c, {onConflict:'code', ignoreDuplicates:true});
       if(error) throw error;
     }
     onProgress && onProgress('正在写入产品编号...');
@@ -541,8 +541,8 @@ async function bulkSetInventory(items, zone, onProgress){
     const invChunks = chunk(items, 500);
     let done = 0;
     for(const c of invChunks){
-      const payload = c.map(i=>({location_code:i.location, barcode:i.barcode, quantity:i.quantity, updated_at:new Date().toISOString()}));
-      const { error } = await sb.from('inventory').upsert(payload, {onConflict:'location_code,barcode'});
+      const payload = c.map(i=>({location_code:i.location, barcode:i.barcode, zone, quantity:i.quantity, updated_at:new Date().toISOString()}));
+      const { error } = await sb.from('inventory').upsert(payload, {onConflict:'location_code,barcode,zone'});
       if(error) throw error;
       done += c.length;
       onProgress && onProgress(`正在写入库存 ${done}/${items.length}...`);
