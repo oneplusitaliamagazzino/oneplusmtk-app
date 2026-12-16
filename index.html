@@ -202,6 +202,8 @@
           <button type="button" data-type="out">🔴出库</button>
         </div>
         <div id="histTableWrap" style="margin-top:10px;"></div>
+        <button class="btn-danger" id="clearHistBtn" style="margin-top:14px;">🔒 清空全部出入库记录</button>
+        <div class="muted" style="margin-top:4px;font-size:12px;">只删除这一页的历史记录，不会影响现在的库存数量。需要输入密码。</div>
       </div>
     </section>
 
@@ -1045,6 +1047,97 @@ async function listAllProductBarcodes(){
   return localDB().products;
 }
 
+/* 取某个区域里所有的 编号+库位（云端一次最多返回1000行，所以分页取全） */
+async function listZoneRows(zone){
+  if(mode==='cloud'){
+    const all = [];
+    for(let from=0; ; from+=1000){
+      const { data, error } = await sb.from('inventory').select('barcode,location_code').eq('zone', zone).range(from, from+999);
+      if(error) throw error;
+      all.push(...data);
+      if(data.length < 1000) break;
+    }
+    return all;
+  }
+  const db = localDB();
+  return db.inventory.filter(r=> localRowZone(db, r)===zone).map(r=>({barcode:r.barcode, location_code:r.location_code}));
+}
+
+/* 架下（产品汇总）是公司全部产品，编号 100% 正确；架上表是手动录入的，可能打错。
+   导入架上时拿架下做对照，只"提示"不改数据：
+   - 架上可以不写 MI / ML 这类字母前缀，大小写、空格也无所谓：2219350、ml 2219350 都算对上 ML2219350，不提示
+   - 去掉前缀以后在架下还是找不到的，才列出来给仓库核对；如果有"只差一位"的架下编号，顺带提示一下 */
+/* 两个编号是否"只差一位"：改了一个字符、多/少一个字符、或相邻两个字符颠倒 */
+function isOneEditApart(a, b){
+  if(!a || !b || a===b) return false;
+  const la = a.length, lb = b.length;
+  if(Math.abs(la-lb) > 1) return false;
+  if(la === lb){
+    const diff = [];
+    for(let i=0;i<la;i++){ if(a[i]!==b[i]){ diff.push(i); if(diff.length>2) return false; } }
+    if(diff.length===1) return true;
+    return diff.length===2 && diff[1]===diff[0]+1 && a[diff[0]]===b[diff[1]] && a[diff[1]]===b[diff[0]];
+  }
+  const [s, l] = la < lb ? [a, b] : [b, a];
+  let i=0, j=0, skipped=false;
+  while(i<s.length && j<l.length){
+    if(s[i]===l[j]){ i++; j++; }
+    else { if(skipped) return false; skipped = true; j++; }
+  }
+  return true;
+}
+
+async function matchToReserve(items){
+  const reserve = await listZoneRows('架下');
+  if(!reserve.length) return {noReserve:true, missing:[], detailRows:[]};
+  const norm = bc=> String(bc).replace(/\s+/g,'').toUpperCase();
+  const core = bc=> norm(bc).replace(/^[A-Z]+/, '');
+  const reserveCodes = [...new Set(reserve.map(r=>r.barcode))];
+  const reserveCoreSet = new Set(reserveCodes.map(core));
+  const reserveCores = reserveCodes.map(r=> [r, core(r)]);
+
+  const missingMap = new Map();
+  const detailRows = [];
+  items.forEach(it=>{
+    const c = core(it.barcode);
+    if(c && reserveCoreSet.has(c)) return;   // 去掉前缀后能对上，算正常
+    if(!missingMap.has(it.barcode)){
+      const near = reserveCores.filter(([, rc])=> isOneEditApart(c, rc)).map(([r])=> r).slice(0, 8);
+      missingMap.set(it.barcode, {barcode: it.barcode, locations: [], near});
+    }
+    const m = missingMap.get(it.barcode);
+    if(!m.locations.includes(it.location)) m.locations.push(it.location);
+    detailRows.push({'库位': it.location, '架上表里的编号': it.barcode, '数量': it.quantity,
+      '架下可能是': m.near.length ? m.near.join('、')+'（只差一位，可能打错了）' : ''});
+  });
+  detailRows.sort((a,b)=> String(a['库位']).localeCompare(String(b['库位'])));
+  return {noReserve:false, missing: [...missingMap.values()], detailRows};
+}
+let lastReserveCheck = null;
+function downloadReserveCheck(){
+  if(!lastReserveCheck || !lastReserveCheck.length) return;
+  const ws = XLSX.utils.json_to_sheet(lastReserveCheck);
+  ws['!cols'] = [{wch:12},{wch:16},{wch:8},{wch:40}];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, '架下找不到的编号');
+  const d = new Date(), pad = n=> String(n).padStart(2,'0');
+  XLSX.writeFile(wb, `架上编号核对清单_${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}.xlsx`);
+}
+function reserveCheckHtml(res){
+  lastReserveCheck = res.detailRows || null;
+  if(res.noReserve) return `<div class="warn" style="margin-top:8px;">💡 架下目前还没有数据，没法对照编号。先导入架下的产品汇总表，以后导入架上时就会自动对照。</div>`;
+  if(!res.missing.length) return `<div class="muted" style="margin-top:8px;">✅ 已和架下对照：这次导入的编号在架下全都找得到（没写 MI/ML 前缀的也算）。</div>`;
+  let h = `<div style="margin-top:10px;"><b>📋 和架下对照：<span style="color:#c0392b;">${res.missing.length} 个编号在架下找不到</span>，共 ${res.detailRows.length} 行</b>（数据已按原样导入）`
+        + `<br/><button class="btn-primary" style="margin-top:6px;width:auto;padding:6px 14px;" onclick="downloadReserveCheck()">⬇️ 下载核对清单（Excel，可以直接发给仓库）</button></div>`;
+  h += `<details class="mismatch" open><summary>⚠️ 架下找不到的编号明细，点击收起/展开</summary>`;
+  h += '<div class="preview-wrap"><table><thead><tr><th>架上编号</th><th>所在库位</th><th>架下可能是</th></tr></thead><tbody>';
+  res.missing.forEach(m=>{
+    const sug = m.near.length ? m.near.map(s=>`<b>${escapeHtml(s)}</b>`).join('、')+'<span class="muted">（只差一位，可能打错了）</span>' : '<span class="muted">没找到相似的</span>';
+    h += `<tr><td>${escapeHtml(m.barcode)}</td><td>${m.locations.map(escapeHtml).join('、')}</td><td>${sug}</td></tr>`;
+  });
+  return h + '</tbody></table></div></details>';
+}
+
 /* ---- 库存导入（覆盖式设置数量） ---- */
 let invParsed = null;
 document.getElementById('invFile').addEventListener('change', async (e)=>{
@@ -1149,6 +1242,13 @@ document.getElementById('invImportBtn').addEventListener('click', async ()=>{
       knownBefore = new Set(products.filter(p=>p.active!==false).map(p=>p.barcode));
     }catch(err){ /* 忽略，不影响导入 */ }
 
+    // 架上：写入前先和架下对照编号（只提示不改数据；放在清空之前，万一出错不会留下一个被清空的区域）
+    let reserveRes = null;
+    if(zone==='架上'){
+      btn.textContent = '正在按架下编号核对...';
+      reserveRes = await matchToReserve(items);
+    }
+
     let clearedCount = 0;
     if(clearFirst){
       btn.textContent = `正在清空"${zone}"区域旧数据...`;
@@ -1159,7 +1259,9 @@ document.getElementById('invImportBtn').addEventListener('click', async ()=>{
     const failed = 0;
 
     let mismatchHtml = '';
-    try{
+    if(reserveRes){
+      mismatchHtml = reserveCheckHtml(reserveRes);
+    } else try{
       const unknown = Array.from(new Set(items.map(i=>i.barcode))).filter(bc=>!knownBefore.has(bc));
       if(unknown.length && knownBefore.size){
         mismatchHtml = `<details class="mismatch" open><summary>💡 有 ${unknown.length} 个编号是第一次出现（之前没入库/出库/导入过），点击查看</summary>` +
@@ -1197,6 +1299,37 @@ document.getElementById('resetInvBtn').addEventListener('click', async ()=>{
     resultEl.innerHTML = `<div class="import-summary bad">❌ 操作失败：${err.message}</div>`;
   }finally{
     btn.disabled = false; btn.textContent = '清空全部库存，开始新一轮盘点';
+  }
+});
+
+/* ---- 清空出入库记录（只删 movements 历史，不动库存） ---- */
+async function clearAllMovements(){
+  if(mode==='cloud'){
+    const { error, count } = await sb.from('movements').delete({count:'exact'}).gte('id', 0);
+    if(error) throw error;
+    return count||0;
+  }
+  const db = localDB();
+  const cnt = db.movements.length;
+  db.movements = [];
+  saveLocalDB(db);
+  return cnt;
+}
+document.getElementById('clearHistBtn').addEventListener('click', async ()=>{
+  const pw = prompt('清空全部出入库记录需要输入密码确认（防止误触）：');
+  if(pw===null) return;
+  if(pw !== RESET_PASSWORD){ toast('❌ 密码不对，已取消清空'); return; }
+  if(!confirm('密码正确。确定要清空全部出入库记录吗？\n\n删除后找不回来。现在的库存数量不受影响。')) return;
+  const btn = document.getElementById('clearHistBtn');
+  btn.disabled = true; btn.textContent = '清空中...';
+  try{
+    const cnt = await clearAllMovements();
+    toast(`✅ 已清空 ${cnt} 条出入库记录`);
+    renderHistory();
+  }catch(err){
+    toast('❌ 清空失败：'+(err.message||''));
+  }finally{
+    btn.disabled = false; btn.textContent = '🔒 清空全部出入库记录';
   }
 });
 
